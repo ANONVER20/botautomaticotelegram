@@ -1,129 +1,204 @@
-import TelegramBot from "node-telegram-bot-api";
-import { ImapFlow } from "imapflow";
-import { simpleParser } from "mailparser";
+require('dotenv').config();
+const TelegramBot = require('node-telegram-bot-api');
+const Imap = require('imap');
+const { simpleParser } = require('mailparser');
 
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-if (!BOT_TOKEN) {
-  console.error("Falta la variable de entorno TELEGRAM_BOT_TOKEN");
+const token = process.env.TELEGRAM_BOT_TOKEN;
+if (!token) {
+  console.error('Falta TELEGRAM_BOT_TOKEN en las variables de entorno.');
   process.exit(1);
 }
 
-const bot = new TelegramBot(BOT_TOKEN, { polling: true });
-const waitingForEmail = new Set();
+const bot = new TelegramBot(token, { polling: true });
 
-const MAILBOXES = [
-  {
-    name: process.env.IMAP_NAME || "Buzón Principal",
-    host: process.env.IMAP_HOST,
-    port: Number(process.env.IMAP_PORT || 993),
-    secure: process.env.IMAP_SECURE !== "false",
-    auth: {
-      user: process.env.IMAP_USER,
-      pass: process.env.IMAP_PASS,
-    },
-  },
-];
-
-function extractCode(text = "") {
-  const match = text.match(/\b(\d{4,8}|[A-Z0-9]{6})\b/);
-  return match ? match[1] : null;
-}
-
-function detectService(from = "", subject = "") {
-  const source = `${from} ${subject}`.toLowerCase();
-  if (source.includes("spotify")) return "SPOTIFY";
-  if (source.includes("netflix")) return "NETFLIX";
-  if (source.includes("google") || source.includes("gmail")) return "GOOGLE";
-  if (source.includes("microsoft") || source.includes("outlook") || source.includes("hotmail")) return "MICROSOFT";
-  if (source.includes("disney")) return "DISNEY+";
-  if (source.includes("prime") || source.includes("amazon")) return "AMAZON";
-  return "SERVICIO";
-}
-
-async function searchCodeInImap(mailbox, targetEmail) {
-  const client = new ImapFlow({
-    host: mailbox.host,
-    port: mailbox.port,
-    secure: mailbox.secure,
-    auth: mailbox.auth,
-    logger: false,
-  });
-
-  await client.connect();
-  const lock = await client.getMailboxLock("INBOX");
-
-  try {
-    const uids = await client.search({ since: new Date(Date.now() - 24 * 3600 * 1000) });
-    for (const uid of uids.reverse().slice(0, 25)) {
-      const msg = await client.fetchOne(uid, { source: true, internalDate: true });
-      const parsed = await simpleParser(msg.source);
-      const rawBody = `${parsed.text || ""} ${parsed.html || ""}`;
-      const recipients = JSON.stringify(parsed.to || "").toLowerCase();
-      const target = targetEmail.toLowerCase();
-
-      if (recipients.includes(target) || rawBody.toLowerCase().includes(target)) {
-        const code = extractCode(`${parsed.subject || ""} ${parsed.text || ""}`);
-        if (code) {
-          return {
-            service: detectService(parsed.from?.text, parsed.subject),
-            code,
-            subject: parsed.subject || "(Sin asunto)",
-            folder: mailbox.name,
-            date: msg.internalDate || new Date(),
-          };
-        }
-      }
-    }
-    return null;
-  } finally {
-    lock.release();
-    await client.logout();
+function normalizeEmail(email) {
+  const clean = (email || '').trim().toLowerCase();
+  const [user, domain] = clean.split('@');
+  if (!user || !domain) return clean;
+  if (domain === 'gmail.com' || domain === 'googlemail.com') {
+    return `${user.replace(/\./g, '')}@gmail.com`;
   }
+  return `${user}@${domain}`;
 }
 
-bot.onText(/\/start|codigo|código/i, (msg) => {
-  waitingForEmail.add(msg.chat.id);
+function getAccountsFromEnv() {
+  const accounts = [];
+  const defaultHost = (process.env.IMAP_HOST || 'imap.gmail.com').trim();
+  const defaultPort = Number(process.env.IMAP_PORT || 993);
+  const defaultSecure = String(process.env.IMAP_SECURE || 'true') !== 'false';
+
+  const addAccount = (label, user, pass) => {
+    const cleanUser = (user || '').trim();
+    const cleanPass = (pass || '').replace(/\s+/g, '');
+    if (!cleanUser || !cleanPass) return;
+
+    const isMicrosoft =
+      cleanUser.toLowerCase().endsWith('@hotmail.com') ||
+      cleanUser.toLowerCase().endsWith('@outlook.com') ||
+      cleanUser.toLowerCase().endsWith('@live.com');
+
+    accounts.push({
+      label,
+      user: cleanUser,
+      normalizedUser: normalizeEmail(cleanUser),
+      password: cleanPass,
+      host: isMicrosoft ? 'outlook.office365.com' : defaultHost,
+      port: defaultPort,
+      tls: defaultSecure
+    });
+  };
+
+  addAccount('IMAP_1', process.env.IMAP_USER, process.env.IMAP_PASS);
+
+  for (let i = 2; i <= 50; i++) {
+    addAccount(`IMAP_${i}`, process.env[`IMAP_USER_${i}`], process.env[`IMAP_PASS_${i}`]);
+  }
+
+  return accounts;
+}
+
+function fetchLatestCodeForAccount(account, queryFilter = '') {
+  return new Promise((resolve, reject) => {
+    const imap = new Imap({
+      user: account.user,
+      password: account.password,
+      host: account.host,
+      port: account.port,
+      tls: account.tls,
+      tlsOptions: { rejectUnauthorized: false },
+      connTimeout: 15000,
+      authTimeout: 15000
+    });
+
+    let finished = false;
+    const done = (err, data) => {
+      if (finished) return;
+      finished = true;
+      try { imap.end(); } catch (_) {}
+      if (err) reject(err);
+      else resolve(data);
+    };
+
+    imap.once('ready', () => {
+      imap.openBox('INBOX', true, (err, box) => {
+        if (err) return done(err);
+        if (!box || box.messages.total === 0) {
+          return done(null, { account: account.user, found: false });
+        }
+
+        const start = Math.max(1, box.messages.total - 9);
+        const range = `${start}:${box.messages.total}`;
+        const messages = [];
+
+        const f = imap.seq.fetch(range, { bodies: '' });
+        f.on('message', (msg) => {
+          msg.on('body', (stream) => {
+            simpleParser(stream)
+              .then((parsed) => {
+                const subject = parsed.subject || '';
+                const from = parsed.from?.text || '';
+                const text = parsed.text || '';
+                const combined = `${subject} ${from} ${text}`.toLowerCase();
+
+                if (queryFilter && !combined.includes(queryFilter.toLowerCase())) {
+                  return;
+                }
+
+                const codeMatch =
+                  text.match(/\b\d{4,8}\b/) ||
+                  subject.match(/\b\d{4,8}\b/);
+
+                messages.push({
+                  date: parsed.date ? new Date(parsed.date).getTime() : 0,
+                  subject,
+                  from,
+                  code: codeMatch ? codeMatch[0] : null,
+                  snippet: text.replace(/\s+/g, ' ').trim().slice(0, 240)
+                });
+              })
+              .catch(() => {});
+          });
+        });
+
+        f.once('error', (fetchErr) => done(fetchErr));
+        f.once('end', () => {
+          setTimeout(() => {
+            messages.sort((a, b) => b.date - a.date);
+            if (!messages.length) {
+              return done(null, { account: account.user, found: false });
+            }
+            done(null, { account: account.user, found: true, latest: messages[0] });
+          }, 400);
+        });
+      });
+    });
+
+    imap.once('error', (err) => done(err));
+    imap.connect();
+  });
+}
+
+const accounts = getAccountsFromEnv();
+console.log(`Cuentas IMAP cargadas con contraseña: ${accounts.length}`);
+
+bot.onText(/\/start/, (msg) => {
+  const list = accounts.length
+    ? accounts.map((a, idx) => `${idx + 1}. ${a.user} (${a.host})`).join('\n')
+    : 'Ninguna cuenta tiene contraseña configurada todavía.';
+
   bot.sendMessage(
     msg.chat.id,
-    "🔑 *Obtener Código de Verificación*\n\nEscribe el *correo* de la cuenta que necesita el código:",
-    { parse_mode: "Markdown" }
+    `Bot listo.\n\nUsa:\n/codigo correo@gmail.com\n/codigo correo@gmail.com netflix\n\nCuentas activas (${accounts.length}):\n${list}`
   );
 });
 
-bot.on("message", async (msg) => {
-  const chatId = msg.chat.id;
-  const text = (msg.text || "").trim();
-  if (!waitingForEmail.has(chatId) || text.startsWith("/")) return;
-
-  waitingForEmail.delete(chatId);
-  await bot.sendMessage(chatId, "⏳ Buscando código reciente...");
-
-  for (const box of MAILBOXES) {
-    if (!box.host || !box.auth.user || !box.auth.pass) continue;
-    try {
-      const found = await searchCodeInImap(box, text);
-      if (found) {
-        const minsAgo = Math.max(1, Math.round((Date.now() - new Date(found.date).getTime()) / 60000));
-        return bot.sendMessage(
-          chatId,
-          [
-            "✅ *Código encontrado:*",
-            "────────────────────",
-            `🔑 *Servicio:* ${found.service}`,
-            `🔢 *Código:* \`${found.code}\``,
-            `📩 *Asunto:* ${found.subject}`,
-            `📥 *Bandeja:* ${found.folder}`,
-            `🕒 *hace ${minsAgo} min*`,
-          ].join("\n"),
-          { parse_mode: "Markdown" }
-        );
-      }
-    } catch (err) {
-      console.error(box.name, err.message);
-    }
+bot.onText(/\/codigo(?:\s+(.+))?/, async (msg, match) => {
+  const rawArgs = (match?.[1] || '').trim();
+  if (!rawArgs) {
+    return bot.sendMessage(msg.chat.id, 'Ejemplo: /codigo manuel.mackay13@gmail.com netflix');
   }
 
-  bot.sendMessage(chatId, "❌ No se encontró un código reciente para ese correo.");
-});
+  const parts = rawArgs.split(/\s+/);
+  const targetNormalized = normalizeEmail(parts[0]);
+  const filterWord = parts.slice(1).join(' ');
 
-console.log("Bot de Telegram iniciado correctamente.");
+  const currentAccounts = getAccountsFromEnv();
+  const matched = currentAccounts.filter((a) => a.normalizedUser === targetNormalized);
+
+  if (!matched.length) {
+    return bot.sendMessage(
+      msg.chat.id,
+      `No encontré ${parts[0]} con IMAP_PASS configurada en las variables de Railway.`
+    );
+  }
+
+  const statusMsg = await bot.sendMessage(msg.chat.id, `Revisando ${matched[0].user}...`);
+
+  try {
+    const result = await fetchLatestCodeForAccount(matched[0], filterWord);
+    if (!result.found) {
+      return bot.editMessageText(
+        `Sin correos coincidentes en ${result.account}.`,
+        { chat_id: msg.chat.id, message_id: statusMsg.message_id }
+      );
+    }
+
+    const { latest } = result;
+    const reply =
+      `Cuenta: ${result.account}\n` +
+      `De: ${latest.from}\n` +
+      `Asunto: ${latest.subject}\n` +
+      `Código detectado: ${latest.code || 'No detectado'}\n` +
+      `Extracto: ${latest.snippet}`;
+
+    await bot.editMessageText(reply, {
+      chat_id: msg.chat.id,
+      message_id: statusMsg.message_id
+    });
+  } catch (err) {
+    await bot.editMessageText(
+      `Error conectando a ${matched[0].user}: ${err.message}`,
+      { chat_id: msg.chat.id, message_id: statusMsg.message_id }
+    );
+  }
+});
