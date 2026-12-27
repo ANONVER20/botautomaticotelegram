@@ -1,13 +1,13 @@
 {
-  "name": "telegram-otp-bot",
+  "name": "telegram-imap-multi-bot",
   "version": "1.0.0",
-  "type": "module",
-  "main": "bot.js",
+  "main": "index.js",
   "scripts": {
-    "start": "node bot.js"
+    "start": "node index.js"
   },
   "dependencies": {
-    "imapflow": "^1.0.167",
+    "dotenv": "^16.4.5",
+    "imap": "^0.8.19",
     "mailparser": "^3.7.1",
     "node-telegram-bot-api": "^0.66.0"
   }
